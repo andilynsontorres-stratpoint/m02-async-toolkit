@@ -1,0 +1,3 @@
+This directory is named `trap.txt` on purpose: the refactor filters on `.txt`, so it
+tries to read this directory as a file and gets EISDIR. That proves the per-entry error
+path adds context and keeps the original error as `cause`.
