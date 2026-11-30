@@ -64,6 +64,37 @@ export function sleep(ms, { signal } = {}) {
   });
 }
 
+/**
+ * Call `fn(attempt)` until it resolves, up to `retries` retries after the first attempt.
+ * Backoff is exponential with "equal jitter": each wait is between 50% and 100% of
+ * `delayMs * 2 ** attempt`, which avoids a thundering herd of identical retries.
+ *
+ * A plain `for` loop drives the attempts on purpose — `forEach`/`map` cannot await, so a
+ * retry built on them would fire every attempt at once.
+ */
+export async function retry(fn, { retries = 3, delayMs = 100, signal } = {}) {
+  if (typeof fn !== "function") throw new TypeError("fn must be a function");
+  if (!Number.isInteger(retries) || retries < 0) {
+    throw new RangeError("retries must be a non-negative integer");
+  }
+  assertDuration(delayMs, "delayMs");
+
+  for (let attempt = 0; ; attempt += 1) {
+    if (signal?.aborted) throw abortReason(signal);
+
+    try {
+      return await fn(attempt);
+    } catch (error) {
+      if (signal?.aborted) throw abortReason(signal);
+      if (attempt >= retries) throw new RetryError(attempt + 1, { cause: error });
+
+      const base = Math.min(delayMs * 2 ** attempt, 30_000);
+      const jittered = Math.round(base / 2 + Math.random() * (base / 2));
+      await sleep(jittered, { signal });
+    }
+  }
+}
+
 export async function runSelfChecks() {
   // sleep — resolves after at least the requested delay.
   {
@@ -85,6 +116,60 @@ export async function runSelfChecks() {
     const elapsed = performance.now() - started;
     assert.ok(elapsed < 1_000, `aborted sleep took ${elapsed.toFixed(1)}ms`);
     console.log("✓ sleep aborts promptly when its signal fires");
+  }
+
+  // retry — succeeds on the third attempt and reports every attempt.
+  {
+    const attempts = [];
+    const value = await retry(
+      (attempt) => {
+        attempts.push(attempt);
+        if (attempt < 2) throw new Error(`transient ${attempt}`);
+        return "ok";
+      },
+      { retries: 3, delayMs: 5 },
+    );
+    assert.equal(value, "ok");
+    assert.deepEqual(attempts, [0, 1, 2]);
+    console.log("✓ retry returns the first success after two failures");
+  }
+
+  // retry — exhausts its retries, preserves the cause, and did not skip the backoff.
+  {
+    const started = performance.now();
+    let calls = 0;
+    await assert.rejects(
+      retry(
+        () => {
+          calls += 1;
+          throw new Error("still broken");
+        },
+        { retries: 2, delayMs: 40 },
+      ),
+      (error) => {
+        assert.equal(error.code, "ERETRY");
+        assert.equal(error.attempts, 3);
+        assert.equal(error.cause.message, "still broken");
+        return true;
+      },
+    );
+    const elapsed = performance.now() - started;
+    assert.equal(calls, 3);
+    assert.ok(elapsed >= 50, `retry backoff totalled only ${elapsed.toFixed(1)}ms`);
+    console.log("✓ retry exhausts, keeps the cause, and actually waited between attempts");
+  }
+
+  // retry — an abort during backoff stops the loop instead of burning retries.
+  {
+    const controller = new AbortController();
+    const started = performance.now();
+    const pending = retry(() => {
+      throw new Error("nope");
+    }, { retries: 5, delayMs: 1_000, signal: controller.signal });
+    setTimeout(() => controller.abort(), 20);
+    await assert.rejects(pending, (error) => error.name === "AbortError");
+    assert.ok(performance.now() - started < 1_000);
+    console.log("✓ retry stops on abort during backoff");
   }
 
   console.log("\nAll async toolkit self-checks passed.");
