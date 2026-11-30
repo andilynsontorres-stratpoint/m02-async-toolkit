@@ -42,6 +42,7 @@ node async-toolkit.mjs
 ✓ mapLimit caps concurrency at 3 and preserves input order
 ✓ mapLimit serialises at limit 1 and handles empty input
 ✓ mapLimit rethrows the first failure without running the whole list
+✓ mapLimit rejects even when the thrown value is undefined
 
 All async toolkit self-checks passed.
 ```
@@ -83,7 +84,8 @@ Both print a `✓`/ordering report and exit non-zero if reality diverges from th
   promise is given a no-op catch so a late rejection is never reported as unhandled.
 - **`mapLimit` is a worker pool, not chunked batches.** `min(limit, items.length)` workers pull the
   next index from a shared counter, so a slow item never stalls the other slots and results keep
-  input order. The first rejection stops new work and is rethrown unchanged.
+  input order. The first rejection stops new work and is rethrown unchanged; a boolean `failed` flag
+  records it, because `failure === undefined` would silently swallow a `throw undefined`.
 - **Timing is asserted, not just printed.** The comparison fails if the parallel median is not at
   least 25% faster, so a noisy or broken run cannot masquerade as a pass.
 
