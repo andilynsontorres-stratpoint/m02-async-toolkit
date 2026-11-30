@@ -150,16 +150,20 @@ export async function mapLimit(items, limit, fn) {
   const source = [...items];
   const results = new Array(source.length);
   let nextIndex = 0;
+  // A boolean flag, not `failure === undefined`: `throw undefined` is legal JS and must
+  // still reject instead of resolving with holes in the result array.
+  let failed = false;
   let failure;
 
   const worker = async () => {
-    while (failure === undefined && nextIndex < source.length) {
+    while (!failed && nextIndex < source.length) {
       const index = nextIndex;
       nextIndex += 1;
       try {
         results[index] = await fn(source[index], index);
       } catch (error) {
-        failure ??= error;
+        failed = true;
+        failure = error;
       }
     }
   };
@@ -167,7 +171,7 @@ export async function mapLimit(items, limit, fn) {
   const workers = Math.min(limit, source.length);
   await Promise.all(Array.from({ length: workers }, worker));
 
-  if (failure !== undefined) throw failure;
+  if (failed) throw failure;
   return results;
 }
 
@@ -339,6 +343,17 @@ export async function runSelfChecks() {
     );
     assert.ok(started < 10, `all ${started} tasks ran after the failure`);
     console.log("✓ mapLimit rethrows the first failure without running the whole list");
+  }
+
+  // mapLimit — a non-Error rejection value (even undefined) still rejects, never holes.
+  {
+    await assert.rejects(
+      mapLimit([1, 2, 3], 2, async () => {
+        throw undefined;
+      }),
+      (reason) => reason === undefined,
+    );
+    console.log("✓ mapLimit rejects even when the thrown value is undefined");
   }
 
   console.log("\nAll async toolkit self-checks passed.");
