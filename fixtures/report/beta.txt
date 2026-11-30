@@ -1,0 +1,3 @@
+Beta report
+This file is longer than alpha.txt so the byte counts differ.
+Ignore the .md file next to it on purpose.
