@@ -95,6 +95,45 @@ export async function retry(fn, { retries = 3, delayMs = 100, signal } = {}) {
   }
 }
 
+/**
+ * Settle with `promise`, or reject with `TimeoutError` after `ms`.
+ *
+ * A promise cannot be cancelled from the outside, so a timeout only stops *waiting*:
+ * the work behind `promise` keeps running. Pass `{ signal }` and give that signal to
+ * the operation itself (for example `fetch(url, { signal })`) when you need real
+ * cancellation. The leftover promise gets a no-op catch so a late rejection is not
+ * reported as unhandled.
+ */
+export async function withTimeout(promise, ms, { signal } = {}) {
+  assertDuration(ms);
+  if (promise === null || typeof promise?.then !== "function") {
+    throw new TypeError("withTimeout expects a promise");
+  }
+  if (signal?.aborted) throw abortReason(signal);
+
+  const pending = Promise.resolve(promise);
+  pending.catch(() => {});
+
+  let abortHandler;
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new TimeoutError(ms)), ms);
+  });
+
+  try {
+    if (!signal) return await Promise.race([pending, deadline]);
+
+    const aborted = new Promise((_, reject) => {
+      abortHandler = () => reject(abortReason(signal));
+      signal.addEventListener("abort", abortHandler, { once: true });
+    });
+    return await Promise.race([pending, deadline, aborted]);
+  } finally {
+    clearTimeout(timer);
+    if (abortHandler) signal.removeEventListener("abort", abortHandler);
+  }
+}
+
 export async function runSelfChecks() {
   // sleep — resolves after at least the requested delay.
   {
@@ -170,6 +209,39 @@ export async function runSelfChecks() {
     await assert.rejects(pending, (error) => error.name === "AbortError");
     assert.ok(performance.now() - started < 1_000);
     console.log("✓ retry stops on abort during backoff");
+  }
+
+  // withTimeout — fast work wins the race.
+  {
+    const value = await withTimeout(sleep(5).then(() => "done"), 500);
+    assert.equal(value, "done");
+    console.log("✓ withTimeout passes through work that beats the deadline");
+  }
+
+  // withTimeout — slow work rejects with a stable code and leaves no unhandled rejection.
+  {
+    const started = performance.now();
+    const never = new Promise((_, reject) => {
+      setTimeout(() => reject(new Error("late failure")), 100);
+    });
+    await assert.rejects(withTimeout(never, 10), (error) => {
+      assert.equal(error.code, "ETIMEDOUT");
+      assert.equal(error.name, "TimeoutError");
+      return true;
+    });
+    assert.ok(performance.now() - started < 100);
+    // Let the late rejection land; a no-op catch inside withTimeout must absorb it.
+    await sleep(120);
+    console.log("✓ withTimeout rejects a slow promise and absorbs its late rejection");
+  }
+
+  // withTimeout — aborting the signal wins the race too.
+  {
+    const controller = new AbortController();
+    const pending = withTimeout(new Promise(() => {}), 5_000, { signal: controller.signal });
+    setTimeout(() => controller.abort(), 10);
+    await assert.rejects(pending, (error) => error.name === "AbortError");
+    console.log("✓ withTimeout honours an abort signal before the deadline");
   }
 
   console.log("\nAll async toolkit self-checks passed.");
