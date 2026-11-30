@@ -134,6 +134,43 @@ export async function withTimeout(promise, ms, { signal } = {}) {
   }
 }
 
+/**
+ * Map an array through an async function with at most `limit` promises in flight.
+ * Results keep their input order regardless of which task finishes first. The first
+ * rejection stops new work and is rethrown once the in-flight tasks settle, so no
+ * worker is left dangling and no rejection is swallowed.
+ */
+export async function mapLimit(items, limit, fn) {
+  if (!Array.isArray(items)) throw new TypeError("items must be an array");
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new RangeError("limit must be a positive integer");
+  }
+  if (typeof fn !== "function") throw new TypeError("fn must be a function");
+
+  const source = [...items];
+  const results = new Array(source.length);
+  let nextIndex = 0;
+  let failure;
+
+  const worker = async () => {
+    while (failure === undefined && nextIndex < source.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      try {
+        results[index] = await fn(source[index], index);
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+  };
+
+  const workers = Math.min(limit, source.length);
+  await Promise.all(Array.from({ length: workers }, worker));
+
+  if (failure !== undefined) throw failure;
+  return results;
+}
+
 export async function runSelfChecks() {
   // sleep — resolves after at least the requested delay.
   {
@@ -242,6 +279,66 @@ export async function runSelfChecks() {
     setTimeout(() => controller.abort(), 10);
     await assert.rejects(pending, (error) => error.name === "AbortError");
     console.log("✓ withTimeout honours an abort signal before the deadline");
+  }
+
+  // mapLimit — never exceeds the limit, keeps order, and puts every worker to use.
+  {
+    let active = 0;
+    let peak = 0;
+    const delays = [30, 5, 20, 1, 10];
+    const results = await mapLimit(delays, 3, async (ms, index) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      try {
+        await sleep(ms);
+        return { index, ms };
+      } finally {
+        active -= 1;
+      }
+    });
+    assert.equal(peak, 3, `expected 3 concurrent tasks, saw ${peak}`);
+    assert.deepEqual(
+      results.map((result) => result.index),
+      [0, 1, 2, 3, 4],
+    );
+    console.log("✓ mapLimit caps concurrency at 3 and preserves input order");
+  }
+
+  // mapLimit — limit 1 is strictly sequential, and an empty input is a no-op.
+  {
+    let active = 0;
+    let peak = 0;
+    await mapLimit([10, 10, 10], 1, async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await sleep(5);
+      active -= 1;
+    });
+    assert.equal(peak, 1);
+    assert.deepEqual(await mapLimit([], 2, () => assert.fail("never called")), []);
+    await assert.rejects(() => mapLimit([1], 0, () => {}), RangeError);
+    console.log("✓ mapLimit serialises at limit 1 and handles empty input");
+  }
+
+  // mapLimit — the first failure propagates and stops scheduling new work.
+  {
+    const boom = new Error("boom");
+    let started = 0;
+    await assert.rejects(
+      mapLimit(
+        Array.from({ length: 10 }, (_, index) => index),
+        2,
+        async (index) => {
+          started += 1;
+          if (index === 2) throw boom;
+          await sleep(5);
+          return index;
+        },
+      ),
+      (error) => error === boom,
+    );
+    assert.ok(started < 10, `all ${started} tasks ran after the failure`);
+    console.log("✓ mapLimit rethrows the first failure without running the whole list");
   }
 
   console.log("\nAll async toolkit self-checks passed.");
